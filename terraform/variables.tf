@@ -39,3 +39,15 @@ variable "asg_desired_capacity" {
   type        = number
   default     = 2
 }
+
+variable "cpu_high_threshold" {
+  description = "Average CPU % that triggers a scale-out"
+  type        = number
+  default     = 60
+}
+
+variable "cpu_low_threshold" {
+  description = "Average CPU % that triggers a scale-in"
+  type        = number
+  default     = 20
+}

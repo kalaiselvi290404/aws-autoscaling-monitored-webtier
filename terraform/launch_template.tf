@@ -20,6 +20,11 @@ resource "aws_launch_template" "web" {
 
   vpc_security_group_ids = [aws_security_group.web_sg.id]
 
+  # 1-minute CPU datapoints, needed for the 60s-period scaling alarms
+  monitoring {
+    enabled = true
+  }
+
   iam_instance_profile {
     name = aws_iam_instance_profile.web_tier_profile.name
   }
