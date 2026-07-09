@@ -25,3 +25,7 @@ ansible/inventory/.cache/
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Personal-use only, not for the public repo
+docs/interview-prep.html
+docs/interview-prep.pdf
