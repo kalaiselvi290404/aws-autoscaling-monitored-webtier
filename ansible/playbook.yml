@@ -1,0 +1,10 @@
+---
+- name: Configure web tier instances
+  hosts: webtier
+  become: true
+  gather_facts: true
+
+  roles:
+    - common
+    - webapp
+    - cloudwatch_agent

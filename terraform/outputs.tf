@@ -17,3 +17,8 @@ output "web_security_group_id" {
   description = "Security group ID attached to web tier instances"
   value       = aws_security_group.web_sg.id
 }
+
+output "ssm_transfer_bucket" {
+  description = "S3 bucket used by the aws_ssm Ansible connection plugin for file transfer"
+  value       = aws_s3_bucket.ssm_transfer.bucket
+}
