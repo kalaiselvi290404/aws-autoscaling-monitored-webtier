@@ -1,0 +1,27 @@
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+# Note: .terraform.lock.hcl is intentionally NOT ignored - commit it for reproducible providers
+
+# Ansible
+*.retry
+ansible/inventory/.cache/
+
+# Secrets / local env
+.env
+*.pem
+*.ppk
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
