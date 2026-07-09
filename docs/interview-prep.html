@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Interview Prep: Auto-Scaling, Monitored Web Tier</title>
+<style>
+  @page { size: A4; margin: 0.45in 0.6in; }
+  * { box-sizing: border-box; }
+  body {
+    font-family: "Segoe UI", Calibri, Arial, sans-serif;
+    font-size: 10.3pt;
+    line-height: 1.38;
+    color: #1a1a1a;
+    margin: 0;
+  }
+  h1 { font-size: 17pt; margin: 0 0 2px 0; }
+  h2 { font-size: 12.5pt; margin: 14px 0 5px 0; border-bottom: 1.2px solid #444; padding-bottom: 2px; }
+  .subtitle { font-size: 10pt; color: #555; margin-bottom: 10px; }
+  .q { font-weight: 600; margin: 9px 0 2px 0; }
+  .a { margin: 0 0 7px 0; }
+  code { font-family: Consolas, monospace; font-size: 9.3pt; background: #f2f2f2; padding: 0 3px; border-radius: 2px; }
+</style>
+</head>
+<body>
+
+<h1>Interview Prep: Auto-Scaling, Monitored Web Tier</h1>
+<div class="subtitle">Anticipated questions and model answers, grounded in what was actually built and actually verified</div>
+
+<h2>Architecture &amp; design decisions</h2>
+
+<div class="q">Q: Walk me through the architecture.</div>
+<div class="a">A: A VPC across two AZs in ap-south-1, with public subnets for the ALB and a NAT gateway, private subnets for the ASG instances. The ALB forwards HTTP to a target group health-checking instances running nginx on Amazon Linux 2023. The ASG scales between 2 and 4 instances on CPU-based CloudWatch alarms. Instances are configured post-launch by Ansible over SSM, and everything's provisioned by Terraform.</div>
+
+<div class="q">Q: Why SimpleScaling with explicit alarms instead of Target Tracking?</div>
+<div class="a">A: Target Tracking is simpler to operate day-to-day and is usually what I'd recommend in production &mdash; it manages its own alarms internally and continuously re-targets. I used explicit SimpleScaling here deliberately, so the alarm-to-policy relationship exists as separate, inspectable Terraform resources, which is more instructive for demonstrating (and being asked about) exactly how the mechanism works. The trade-off I found in practice: SimpleScaling alarms re-fire their action on every subsequent breaching evaluation while the alarm stays in ALARM, paced by the policy's cooldown, not just once on the initial transition &mdash; which I confirmed empirically rather than assumed, and which is actually what let scale-in fully unwind back to min_size on its own.</div>
+
+<div class="q">Q: Why only one NAT gateway instead of one per AZ?</div>
+<div class="a">A: Cost trade-off for a demo/portfolio environment &mdash; a second NAT gateway roughly doubles that line item for redundancy that isn't being exercised here. In production I'd use one NAT gateway per AZ, since a single shared NAT gateway is a cross-AZ single point of failure for egress traffic from the other AZ's private subnet.</div>
+
+<div class="q">Q: Why no SSH anywhere, and how do you actually get onto a box?</div>
+<div class="a">A: The instance role only grants <code>AmazonSSMManagedInstanceCore</code>, no key pair is attached to the launch template, and no security group opens port 22. Interactive access is via SSM Session Manager; Ansible's own connection transport (<code>community.aws.aws_ssm</code>) rides the same channel. That means there's exactly one remote-access mechanism to reason about and audit &mdash; not a Session Manager path and a separate SSH path that could drift out of sync.</div>
+
+<div class="q">Q: How does Ansible know about new instances after a scale-out?</div>
+<div class="a">A: It doesn't need to be told &mdash; the inventory is dynamic (<code>amazon.aws.aws_ec2</code> plugin), filtered by a <code>Project</code> tag that's propagated to every ASG instance automatically. Re-running the playbook picks up any new instance with zero inventory edits. I actually tested this: manually bumped the ASG to 3, confirmed the new instance appeared in <code>ansible-inventory --graph</code>, and reran the playbook to see it get fully configured while the two already-configured instances stayed a no-op.</div>
+
+<div class="q">Q: What would you change for production?</div>
+<div class="a">A: NAT gateway per AZ; Target Tracking scaling policies (simpler operationally) or a step-scaling policy with more granular steps; HTTPS on the ALB with ACM and a real domain; the CloudWatch agent config and app deployment pushed through immutable AMIs baked in a pipeline rather than configured post-launch, to shrink the window where a freshly-launched instance is only running the launch-time bootstrap; and probably a WAF in front of the ALB.</div>
+
+<h2>Troubleshooting stories (real bugs hit while building this)</h2>
+
+<div class="q">Q: Tell me about a bug you ran into and how you found it.</div>
+<div class="a">A: The CloudWatch agent set-up had a task that templated its config file, plus a notify-handler that re-ran <code>amazon-cloudwatch-agent-ctl -a fetch-config</code> to apply it. Both the task and the handler ran the exact same command. It turned out that command <em>consumes</em> the config file as part of processing it &mdash; so the first run (in the task itself) succeeded and deleted the source file, and the handler then failed every time because the file it expected was already gone. The fix was recognizing the handler was pure redundancy: the task already applies the config correctly on every run by design, so I removed the handler entirely rather than trying to make two invocations coexist.</div>
+
+<div class="q">Q: Tell me about a time your assumption turned out to be wrong.</div>
+<div class="a">A: I initially told a stakeholder that CloudWatch alarms only invoke their action once, on the state transition into ALARM &mdash; and that a sustained breach wouldn't re-trigger a scaling policy without the alarm flipping back to OK first. During a live load test I watched the ASG scale in twice (4&rarr;3, then 3&rarr;2) while the alarm's own history showed only one OK&rarr;ALARM transition. The real mechanism: the alarm keeps invoking the action on every subsequent breaching evaluation, and the Auto Scaling policy's cooldown is what paces how often that actually results in a capacity change. I corrected the claim on the spot, cross-checked it against <code>describe-alarm-history</code> and <code>describe-scaling-activities</code> output rather than trusting my memory of the docs, and documented the corrected behavior. The broader lesson: verify against live API output, especially for anything with real operational consequences, rather than reasoning from recalled documentation.</div>
+
+<div class="q">Q: Describe an unexpected side effect you had to react to mid-task.</div>
+<div class="a">A: During the load test I stressed CPU on only the original two instances, expecting a single scale-out. After the first scale-out (2&rarr;3), the ASG-average CPU stayed above the 60% alarm threshold, because the new third instance was idle and didn't dilute the average enough &mdash; roughly 68% average across (100%, 100%, ~5%). That triggered a second scale-out, capped correctly at max_size=4. It's a real "dilution math" consideration for anyone running a CPU-threshold scaling demo with more than a couple of instances: the marginal effect of one more idle instance on the group average shrinks as the group gets bigger.</div>
+
+<div class="q">Q: How did you handle a bug in your local tooling, not the AWS side?</div>
+<div class="a">A: Ansible refused to load its own <code>ansible.cfg</code>, warning the directory was "world-writable" &mdash; even though I hadn't set any unusual permissions. The project lives on a Windows filesystem mounted into WSL, and by default that mount doesn't preserve real POSIX permission bits, so everything looks like 777 to Linux regardless of what <code>chmod</code> reports. The fix was enabling <code>metadata</code> mode in WSL's automount config, which makes permission bits actually persist on that mount, then re-running <code>chmod</code> for real.</div>
+
+<h2>Terraform / IaC</h2>
+
+<div class="q">Q: How is your IAM permission scoped, and why?</div>
+<div class="a">A: The instance role has three attachments: the AWS-managed <code>AmazonSSMManagedInstanceCore</code> for Session Manager; a custom policy for <code>cloudwatch:PutMetricData</code> and log actions; and a custom policy scoped to only the specific S3 bucket used for the Ansible SSM file-transfer channel &mdash; not S3 read/write in general. I deliberately did not add EC2 describe permissions to this role, even though a prior project of mine needed exactly that, because in this project the dynamic inventory runs from the operator's own already-privileged machine, not from an EC2 instance &mdash; so that permission would have been attached to the wrong principal and would have done nothing.</div>
+
+<div class="q">Q: How did you verify infrastructure changes before considering a phase done?</div>
+<div class="a">A: Every phase had a live check, not just a clean <code>terraform apply</code>: curling the ALB DNS name and confirming load-balanced instance IDs in the response; checking target-group health via the API; running the Ansible playbook a second time to confirm true idempotency (zero <code>changed</code> on a repeat run); and for the scaling phase, watching real CloudWatch alarm state and ASG activity logs during an actual load test rather than trusting the Terraform plan alone.</div>
+
+<div class="q">Q: How do you keep Terraform state and reality in sync when you make out-of-band changes (like the load test)?</div>
+<div class="a">A: The load test deliberately avoided touching anything Terraform manages as a fixed value: instance count changes came from the ASG's own scaling policies (which Terraform doesn't try to pin to a literal number once policies exist), and the temporary desired-capacity bump used to test dynamic-inventory auto-discovery was reset back to the original value before moving on, so <code>terraform plan</code> showed no drift afterward.</div>
+
+<h2>Behavioral / general</h2>
+
+<div class="q">Q: How do you decide when something is "done" versus needs more polish?</div>
+<div class="a">A: I try to hold code to what would survive a second look: is a task actually idempotent (verified by running it twice), does a stated design decision have a real trade-off I could defend out loud, and does a claim about system behavior come from something I actually observed rather than recalled. Several fixes in this project came directly from applying that bar to my own first draft &mdash; the timestamp that broke idempotency, the redundant CloudWatch handler, and the corrected claim about alarm re-firing all came from checking rather than assuming.</div>
+
+</body>
+</html>

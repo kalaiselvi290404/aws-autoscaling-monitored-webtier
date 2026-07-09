@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Case Study: Auto-Scaling, Monitored Web Tier</title>
+<style>
+  @page { size: A4; margin: 0.45in 0.6in; }
+  * { box-sizing: border-box; }
+  body {
+    font-family: "Segoe UI", Calibri, Arial, sans-serif;
+    font-size: 10.3pt;
+    line-height: 1.38;
+    color: #1a1a1a;
+    margin: 0;
+  }
+  h1 { font-size: 17pt; margin: 0 0 2px 0; }
+  h2 { font-size: 12.5pt; margin: 14px 0 5px 0; border-bottom: 1.2px solid #444; padding-bottom: 2px; }
+  h3 { font-size: 10.8pt; margin: 9px 0 3px 0; }
+  p { margin: 3px 0 6px 0; }
+  ul, ol { margin: 3px 0 6px 0; padding-left: 18px; }
+  li { margin: 1px 0; }
+  .subtitle { font-size: 10pt; color: #555; margin-bottom: 10px; }
+  code { font-family: Consolas, monospace; font-size: 9.3pt; background: #f2f2f2; padding: 0 3px; border-radius: 2px; }
+  pre { font-family: Consolas, monospace; font-size: 9pt; background: #f2f2f2; padding: 6px 8px; border-radius: 3px; margin: 4px 0 8px 0; overflow-wrap: break-word; white-space: pre-wrap; }
+  table { border-collapse: collapse; width: 100%; margin: 4px 0 8px 0; font-size: 9.6pt; }
+  th, td { border: 1px solid #ccc; padding: 3px 6px; text-align: left; vertical-align: top; }
+  th { background: #eee; }
+  .fig { border: 1.5px dashed #999; padding: 8px; margin: 6px 0 10px 0; font-size: 9.3pt; color: #666; background: #fafafa; }
+  .callout { background: #f5f7fa; border-left: 3px solid #555; padding: 5px 8px; margin: 5px 0 8px 0; }
+</style>
+</head>
+<body>
+
+<h1>Auto-Scaling, Monitored Web Tier</h1>
+<div class="subtitle">Project 3 of a 3-project AWS portfolio &middot; Terraform + Ansible + CloudWatch &middot; ap-south-1 (Mumbai)</div>
+
+<h2>Objective</h2>
+<p>Build a self-healing EC2 web tier that scales automatically on real load, is configured with a proper configuration-management tool rather than a golden image, and is observable end-to-end &mdash; while using no SSH keys or bastion host anywhere in the design. The goal was to demonstrate the full operational loop a production web tier needs: provision &rarr; configure &rarr; monitor &rarr; scale &rarr; verify, and to prove each step with a live test rather than just a static architecture diagram.</p>
+
+<h2>Architecture</h2>
+<p>A single VPC (<code>10.0.0.0/16</code>) spans two Availability Zones. Two public subnets carry the Application Load Balancer and a single NAT gateway; two private subnets carry the Auto Scaling Group's EC2 instances, which have no public IPs. An internet-facing ALB terminates HTTP and forwards to a target group health-checking <code>/</code>. The Launch Template runs Amazon Linux 2023 on <code>t3.micro</code>, enforces IMDSv2, and enables detailed (1-minute) monitoring. The ASG is configured for <code>min=2 / max=4 / desired=2</code>.</p>
+<p>Access to instances is exclusively through AWS Systems Manager Session Manager: the instance IAM role carries <code>AmazonSSMManagedInstanceCore</code>, a narrow CloudWatch push policy, and an S3 read/write policy scoped only to the bucket used for Ansible's file-transfer channel. There is no key pair associated with the Launch Template and no port 22 open anywhere in the security groups.</p>
+<p>Configuration management is Ansible, executed from a WSL control node (Windows lacks official Ansible control-node support), targeting instances through a dynamic inventory built on the <code>amazon.aws.aws_ec2</code> plugin, filtered by a <code>Project</code> tag propagated to every ASG instance. The connection transport is the <code>community.aws.aws_ssm</code> plugin &mdash; the same SSM channel used for interactive access, so there is exactly one remote-access mechanism in the whole design, not two. The playbook installs nginx, deploys a small templated index page (so each instance visibly identifies itself), and installs/configures the CloudWatch agent for custom memory/disk metrics.</p>
+<p>Scaling is driven by two explicit CloudWatch alarms &mdash; deliberately using classic <code>SimpleScaling</code> policies rather than Target Tracking, so the alarm-to-policy relationship exists as separate, inspectable resources instead of being folded into one opaque Target Tracking resource. A high-CPU alarm (ASG-average <code>CPUUtilization</code> &gt; 60% for 2 consecutive 60-second periods) triggers a <code>+1</code> scale-out policy; a low-CPU alarm (&lt; 20% for 3 consecutive 120-second periods, i.e. 6 minutes) triggers a <code>-1</code> scale-in policy. A CloudWatch dashboard visualizes instance count, average CPU (with the two threshold values annotated directly on the chart), ALB request count, and ALB target response time.</p>
+
+<div class="fig">[Insert screenshot: architecture diagram / VPC resource map, if available]</div>
+
+<h2>Implementation approach</h2>
+<p>Work was sequenced in six phases, each independently verified before moving on rather than built all at once and debugged at the end:</p>
+<ol>
+<li><b>Groundwork</b> &mdash; repo scaffolding, and the IAM instance role (CloudWatch push + SSM, deliberately <i>without</i> the Ansible-inventory permissions carried over by habit from a prior project &mdash; see Challenge 1 below).</li>
+<li><b>Core infrastructure</b> &mdash; VPC, subnets, NAT, security groups, launch template, ASG, ALB, applied and verified with live <code>curl</code> requests against the ALB DNS name and target-health checks before proceeding.</li>
+<li><b>Configuration management</b> &mdash; dynamic inventory and Ansible playbook, tested against the live instances, then explicitly tested against a manually scaled-out third instance to prove new instances get auto-discovered and configured with no manual inventory changes.</li>
+<li><b>Monitoring &amp; scaling</b> &mdash; CloudWatch alarms, scaling policies, and dashboard; required a mid-phase fix (detailed monitoring) once alarms sat in <code>INSUFFICIENT_DATA</code>.</li>
+<li><b>Load test</b> &mdash; a live CPU-stress test to trigger real scale-out and scale-in, screenshotted at each state transition.</li>
+<li><b>Teardown &amp; documentation</b> &mdash; this document, an interview-prep companion, and a full <code>terraform destroy</code> once all artifacts were captured.</li>
+</ol>
+
+<h2>Key challenges and how they were solved</h2>
+
+<h3>1. A carried-over IAM assumption that didn't actually apply</h3>
+<p>A prior project's lesson was "the EC2 instance role needs <code>ec2:DescribeInstances</code>/<code>DescribeTags</code> or Ansible's dynamic inventory breaks." Applied naively here, that policy would have been attached to the wrong principal: in this project Ansible runs from the operator's own machine (with already-admin credentials), not from an EC2 instance, so the fleet's instance role has no need for those permissions at all. Catching this before writing the code avoided shipping a policy that looked like a fix but did nothing.</p>
+
+<h3>2. HTTP load doesn't reliably burn CPU</h3>
+<p>The deployed app is a static nginx page. Static content serving is nearly free on CPU &mdash; a realistic HTTP load test would not reliably cross a 60% CPU threshold without unrealistic concurrency. The load test instead used <code>aws ssm send-command</code> to run short, self-terminating CPU-burn loops directly on the target instances (one per vCPU, wrapped in <code>setsid</code> and <code>timeout</code> so they survive the invoking shell's exit and self-expire as a safety net). This reused the exact same SSM access already built for Session Manager, at zero additional IAM surface.</p>
+
+<h3>3. Detailed monitoring was required for the alarms to ever evaluate</h3>
+<p>Standard EC2 monitoring only reports <code>CPUUtilization</code> every 5 minutes; the 60-second-period alarms designed for a responsive demo sat in <code>INSUFFICIENT_DATA</code> indefinitely against that cadence. Fixed by enabling detailed (1-minute) monitoring on the Launch Template and running an ASG instance refresh so the already-running instances picked up the change &mdash; a deliberate, small ongoing cost (~$2/instance/month) traded for a demonstrably fast feedback loop.</p>
+
+<h3>4. A non-idempotent Ansible task masked as idempotent</h3>
+<p>An early version of the web-page template embedded a rendered timestamp, so the deploy task reported <code>changed</code> on every run and fired the nginx-restart handler every time &mdash; a subtle idempotency violation that would have looked fine on a single run but wouldn't survive scrutiny in a repeat run. Removed the timestamp; the task now correctly reports <code>ok</code> (no-op) when nothing has changed.</p>
+
+<h3>5. A CloudWatch agent config file that consumes itself</h3>
+<p><code>amazon-cloudwatch-agent-ctl -a fetch-config -c file:&lt;path&gt;</code> consumes the referenced file as part of processing it. An Ansible task and its own notify-handler both ran that exact command; the first invocation succeeded and the file was gone by the time the handler fired, so the handler failed on every run. Fixed by removing the redundant handler &mdash; the task itself is already the correct, idempotent way to apply a fresh config on each run.</p>
+
+<h3>6. Two real, non-obvious auto-scaling behaviors, discovered only by testing live</h3>
+<p>The load test surfaced two things no architecture diagram would have predicted:</p>
+<ul>
+<li><b>Cascading scale-out.</b> After the first scale-out (2&rarr;3), the ASG-average CPU stayed above the 60% threshold, because the freshly-launched third instance was not part of the stress load and its near-idle CPU didn't dilute the average enough &mdash; <code>(100 + 100 + ~5) / 3 &asymp; 68%</code>. This triggered a second scale-out (3&rarr;4), correctly capped by <code>max_size</code>. It's a real "dilution math" risk worth designing for explicitly in any threshold-based scaling policy.</li>
+<li><b>Alarm re-firing, not transition-only.</b> A CloudWatch alarm kept invoking its Auto Scaling action on every subsequent breaching evaluation while remaining continuously in <code>ALARM</code> &mdash; not only on the initial <code>OK&rarr;ALARM</code> transition. Confirmed via <code>describe-alarm-history</code> (a single transition recorded) alongside <code>describe-scaling-activities</code> (two separate policy invocations, spaced almost exactly by the scale-in policy's 180-second cooldown). This is what let the ASG walk itself all the way back down to <code>min_size</code> unassisted after the load stopped.</li>
+</ul>
+
+<h2>Verification and results</h2>
+<table>
+<tr><th>Checkpoint</th><th>Result</th></tr>
+<tr><td>ALB serving traffic, load-balanced across instances</td><td>Confirmed via repeated <code>curl</code>, alternating instance IDs in the response body</td></tr>
+<tr><td>Dynamic inventory auto-discovery of a new instance</td><td>Confirmed: a manually scaled-out 3rd instance appeared in <code>ansible-inventory --graph</code> with zero config changes, and the playbook configured it (<code>changed=5</code>) while leaving already-configured instances untouched</td></tr>
+<tr><td>Scale-out under real CPU load</td><td>Confirmed: alarm &rarr; ALARM, ASG activity log shows policy invocation and instance launch, new instance passes ALB health check and receives live traffic</td></tr>
+<tr><td>Scale-in after load removed</td><td>Confirmed: ASG returned fully to <code>min_size=2</code>, unassisted, across two separate alarm-triggered decrements</td></tr>
+</table>
+
+<div class="fig">[Insert screenshot: CloudWatch dashboard during load &mdash; instance count step-up and CPU spike]</div>
+<div class="fig">[Insert screenshot: webtier-high-cpu alarm transitioning to ALARM]</div>
+<div class="fig">[Insert screenshot: EC2 console showing instances launched at different times during the scale-out cascade]</div>
+<div class="fig">[Insert screenshot: dashboard after scale-in, instance count back at 2]</div>
+
+<h2>Skills demonstrated</h2>
+<p>Terraform (VPC networking, IAM least-privilege design, Auto Scaling, ALB, CloudWatch alarms/dashboards as code); Ansible (dynamic inventory design, idempotent role/task design, SSM-based agentless connection instead of SSH); AWS Systems Manager (Session Manager, Run Command) as a complete SSH replacement; CloudWatch (custom metrics via the unified agent, alarm design, dashboards); and, throughout, verifying every claim against live AWS API output rather than assuming documented behavior &mdash; which is exactly how the two auto-scaling findings above were actually confirmed rather than guessed at.</p>
+
+<h2>Cost and cleanup</h2>
+<p>Running cost for the few hours of active testing was minimal (NAT gateway and ALB hourly charges, up to 4 <code>t3.micro</code> instances briefly, detailed monitoring, negligible S3/CloudWatch spend). All 37 Terraform-managed resources were destroyed via <code>terraform destroy</code> immediately after this document and the accompanying interview-prep write-up were finalized, confirmed empty in the AWS console.</p>
+
+</body>
+</html>
